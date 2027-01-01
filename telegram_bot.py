@@ -175,7 +175,8 @@ def save_watches(watches):
 
 _cosmetics_cache = None
 _checked_accounts = {}  # chat_id -> [summary lines], no tokens kept
-_last_locker = {}  # chat_id -> [message texts] from the last check
+_last_locker = {}  # chat_id -> reply tuples from the last check
+_locker_result = {}  # chat_id -> replies from the check just run, or None
 _pending = {}  # chat_id -> "code" or "watch", what the next message is
 
 
@@ -276,7 +277,7 @@ TYPE_LABELS = [
 
 
 def summarise_locker(display_name, athena, common_core):
-    """Return (summary_text, [skin names rarest first], counts dict)."""
+    """Return (summary, [skin names], counts, [skin cosmetic dicts])."""
     catalog = {}
     try:
         catalog = cosmetics_by_id()
@@ -298,14 +299,18 @@ def summarise_locker(display_name, athena, common_core):
             kind, name, rarity = "outfit", cosmetic_id, ""
         else:
             continue
-        by_type.setdefault(kind, []).append((RARITY_ORDER.get(rarity, 9), name))
+        by_type.setdefault(kind, []).append(
+            (RARITY_ORDER.get(rarity, 9), name, cosmetic or {"name": name})
+        )
 
     vbucks = 0
     for item in profile_items(common_core).values():
         if item.get("templateId", "").startswith("Currency:Mtx"):
             vbucks += item.get("quantity", 0) or 0
 
-    skins = [name for _, name in sorted(by_type.get("outfit", []))]
+    outfit_items = sorted(by_type.get("outfit", []), key=lambda x: (x[0], x[1]))
+    skins = [name for _, name, _ in outfit_items]
+    skin_details = [cosmetic for _, _, cosmetic in outfit_items]
     counts = {kind: len(items) for kind, items in by_type.items()}
 
     lines = [f"🎮 {display_name}"]
@@ -320,7 +325,7 @@ def summarise_locker(display_name, athena, common_core):
     )
     if other:
         lines.append(f"Other cosmetics: {other}")
-    return "\n".join(lines), skins, counts
+    return "\n".join(lines), skins, counts, skin_details
 
 
 def chunk_lines(header, lines, limit=3500):
@@ -336,8 +341,115 @@ def chunk_lines(header, lines, limit=3500):
     return messages
 
 
+RARITY_COLORS = {
+    "mythic": (255, 190, 40), "exotic": (0, 200, 220),
+    "legendary": (222, 130, 30), "icon": (0, 170, 190),
+    "marvel": (190, 30, 40), "dc": (40, 70, 160),
+    "starwars": (30, 60, 120), "gaminglegends": (90, 60, 180),
+    "epic": (150, 60, 210), "rare": (40, 130, 220),
+    "uncommon": (70, 170, 70), "common": (140, 140, 140),
+    "slurp": (0, 200, 200), "frozen": (140, 210, 255),
+    "lava": (230, 90, 20), "dark": (90, 40, 130),
+    "shadow": (70, 70, 90),
+}
+_icon_cache = {}
+
+
+def _download_icon(url):
+    if url in _icon_cache:
+        return _icon_cache[url]
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "fortnite-skin-checker/1.0"}
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = r.read()
+    except Exception:
+        data = None
+    _icon_cache[url] = data
+    return data
+
+
+def make_locker_image(display_name, skin_details):
+    """Grid image of all skins, rarest first, like a locker poster."""
+    import io
+    from concurrent.futures import ThreadPoolExecutor
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    cols = 25 if len(skin_details) > 300 else 15
+    tile_w, tile_h, header_h = 110, 134, 92
+    rows = (len(skin_details) + cols - 1) // cols
+    img = Image.new("RGB", (cols * tile_w, header_h + rows * tile_h), (10, 10, 12))
+    draw = ImageDraw.Draw(img)
+
+    def font(size):
+        try:
+            return ImageFont.load_default(size=size)
+        except Exception:
+            return ImageFont.load_default()
+
+    draw.text((18, 10), f"{len(skin_details)}", fill=(255, 255, 255), font=font(44))
+    draw.text((18, 58), "Skins", fill=(200, 200, 200), font=font(24))
+    right = f"{display_name}\n{time.strftime('%d %B %Y', time.gmtime())}"
+    draw.multiline_text(
+        (cols * tile_w - 18, 16), right, fill=(220, 220, 220),
+        font=font(22), anchor="ra", align="right",
+    )
+
+    urls = []
+    for cosmetic in skin_details:
+        images = cosmetic.get("images") or {}
+        urls.append(images.get("smallIcon") or images.get("icon"))
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        icons = list(pool.map(lambda u: _download_icon(u) if u else None, urls))
+
+    name_font = font(11)
+    for index, (cosmetic, icon_data) in enumerate(zip(skin_details, icons)):
+        x = (index % cols) * tile_w
+        y = header_h + (index // cols) * tile_h
+        rarity = (cosmetic.get("rarity") or {}).get("value", "")
+        color = RARITY_COLORS.get(rarity, (100, 100, 110))
+        draw.rectangle([x, y, x + tile_w - 1, y + tile_h - 1], fill=color)
+        if icon_data:
+            try:
+                icon = Image.open(io.BytesIO(icon_data)).convert("RGBA")
+                icon.thumbnail((tile_w, tile_h - 26))
+                img.paste(
+                    icon,
+                    (x + (tile_w - icon.width) // 2, y + (tile_h - 26 - icon.height) // 2),
+                    icon,
+                )
+            except Exception:
+                pass
+        name = (cosmetic.get("name") or "").upper()
+        # Fit the name on up to two lines at the bottom of the tile.
+        words, lines, line = name.split(), [], ""
+        for word in words:
+            trial = f"{line} {word}".strip()
+            if draw.textlength(trial, font=name_font) <= tile_w - 6:
+                line = trial
+            else:
+                lines.append(line)
+                line = word
+        if line:
+            lines.append(line)
+        lines = lines[:2]
+        draw.rectangle([x, y + tile_h - 26, x + tile_w - 1, y + tile_h - 1], fill=(0, 0, 0))
+        for i, text_line in enumerate(lines):
+            draw.text(
+                (x + tile_w / 2, y + tile_h - 24 + i * 12), text_line,
+                fill=(255, 255, 255), font=name_font, anchor="ma",
+            )
+
+    buffer = io.BytesIO()
+    img.save(buffer, "JPEG", quality=88)
+    return buffer.getvalue()
+
+
 def locker_messages(chat_id, code, user_id=None):
     """Check one Epic account. Returns a list of message texts."""
+    _locker_result[str(chat_id)] = None
     if ALLOWED_USER_ID and str(user_id or chat_id) != ALLOWED_USER_ID:
         return ["This bot is private — only its owner can check lockers."]
     code = extract_auth_code(code)
@@ -367,16 +479,46 @@ def locker_messages(chat_id, code, user_id=None):
         if access_token:
             epic_kill_session(access_token)
 
-    summary, skins, counts = summarise_locker(display_name, athena, common_core)
+    summary, skins, counts, skin_details = summarise_locker(
+        display_name, athena, common_core
+    )
     _checked_accounts.setdefault(str(chat_id), []).append(
         f"{display_name} — {counts.get('outfit', 0)} skins"
     )
     if not skins:
         messages = [summary + "\n\nNo skins found on this account."]
-    else:
-        messages = chunk_lines(summary + f"\n\nAll {len(skins)} skins:", skins)
-    _last_locker[str(chat_id)] = messages
+        _last_locker[str(chat_id)] = [(messages[0], None)]
+        return messages
+
+    messages = chunk_lines(summary + f"\n\nAll {len(skins)} skins:", skins)
+    replies = [(summary, None)]
+    try:
+        image = make_locker_image(display_name, skin_details)
+        safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", display_name)
+        replies.append(
+            (
+                f"🎒 {display_name} — {len(skins)} skins",
+                None,
+                None,
+                image,
+                f"{safe_name}_locker.jpg",
+            )
+        )
+    except Exception as error:
+        print("Locker image failed:", error, flush=True)
+        replies = [(msg, None) for msg in messages]
+    _last_locker[str(chat_id)] = replies
+    _locker_result[str(chat_id)] = replies
     return messages
+
+
+def locker_replies(chat_id, code, user_id=None):
+    """Reply tuples for a locker check, including the grid image."""
+    messages = locker_messages(chat_id, code, user_id)
+    result = _locker_result.get(str(chat_id))
+    if result:
+        return result
+    return [(msg, None) for msg in messages]
 
 
 def locker_help():
@@ -406,7 +548,7 @@ def handle_text(chat_id, text, user_id=None):
     if text == BUTTON_LOCKER:
         last = _last_locker.get(str(chat_id))
         if last:
-            return [(msg, None) for msg in last]
+            return list(last)
         _pending[str(chat_id)] = "code"
         return (
             "No locker checked yet.\n\n" + locker_help(),
@@ -429,7 +571,7 @@ def handle_text(chat_id, text, user_id=None):
     # A message we asked for: an Epic code or a skin to watch.
     pending = _pending.pop(str(chat_id), None)
     if pending == "code" and not text.startswith("/"):
-        return [(msg, None) for msg in locker_messages(chat_id, text, user_id)]
+        return locker_replies(chat_id, text, user_id)
     if pending == "watch" and not text.startswith("/"):
         text = "/watch " + text
 
@@ -447,7 +589,7 @@ def handle_text(chat_id, text, user_id=None):
         if not argument:
             _pending[str(chat_id)] = "code"
             return locker_help(), None, CONNECT_INLINE
-        return [(msg, None) for msg in locker_messages(chat_id, argument, user_id)]
+        return locker_replies(chat_id, argument, user_id)
 
     if command == "/accounts":
         checked = _checked_accounts.get(str(chat_id), [])
@@ -500,7 +642,39 @@ def handle_text(chat_id, text, user_id=None):
     return check_skin(text)
 
 
-def send_reply(chat_id, text, photo=None, markup=None):
+def send_document(chat_id, filename, data, caption):
+    boundary = "----fortnite-locker-boundary"
+    parts = []
+    for name, value in [
+        ("chat_id", str(chat_id)),
+        ("caption", caption[:1024]),
+        ("reply_markup", json.dumps(KEYBOARD)),
+    ]:
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; "
+            f'name="{name}"\r\n\r\n{value}\r\n'.encode()
+        )
+    parts.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; "
+        f'name="document"; filename="{filename}"\r\n'
+        "Content-Type: image/jpeg\r\n\r\n".encode()
+        + data
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{TOKEN}/sendDocument",
+        data=b"".join(parts),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def send_reply(chat_id, text, photo=None, markup=None, document=None, filename=None):
+    if document:
+        send_document(chat_id, filename or "locker.jpg", document, text)
+        return
     markup = markup or KEYBOARD
     if photo:
         try:
@@ -548,7 +722,9 @@ def handle_update(update):
     for reply in replies:
         text, photo = reply[0], reply[1]
         markup = reply[2] if len(reply) > 2 else None
-        send_reply(chat_id, text, photo, markup)
+        document = reply[3] if len(reply) > 3 else None
+        filename = reply[4] if len(reply) > 4 else None
+        send_reply(chat_id, text, photo, markup, document, filename)
 
 
 def check_watches():
