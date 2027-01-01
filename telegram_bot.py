@@ -86,6 +86,12 @@ KEYBOARD = {
     "resize_keyboard": True,
     "is_persistent": True,
 }
+# Inline URL button: one tap opens Epic's sign-in/code page.
+CONNECT_INLINE = {
+    "inline_keyboard": [
+        [{"text": "🔗 Open Epic login", "url": EPIC_AUTH_CODE_URL}]
+    ]
+}
 
 
 def get_json(url, timeout=20):
@@ -375,14 +381,13 @@ def locker_messages(chat_id, code, user_id=None):
 def locker_help():
     return (
         "Check your own account's locker — never send your password.\n\n"
-        "1. Sign in at epicgames.com in your phone browser\n"
-        "2. Open this link in the same browser:\n"
-        f"{EPIC_AUTH_CODE_URL}\n"
+        "1. Tap 🔗 Open Epic login below\n"
+        "2. Sign in to Epic if it asks\n"
         "3. Copy the long authorizationCode it shows\n"
-        "4. Paste it here fast — just the code on its own\n\n"
+        "4. Come back here and paste it fast — just the code on its own\n\n"
         "The code expires in a few minutes and works once. "
         "I read the locker once, don't save your login, and end the "
-        "Epic session. Repeat with /locker for each of your accounts."
+        "Epic session. Tap Connect account again for each account."
     )
 
 
@@ -395,7 +400,7 @@ def handle_text(chat_id, text, user_id=None):
     # Buttons send their label as a message.
     if text == BUTTON_CONNECT:
         _pending[str(chat_id)] = "code"
-        return locker_help(), None
+        return locker_help(), None, CONNECT_INLINE
     if text == BUTTON_LOCKER:
         last = _last_locker.get(str(chat_id))
         if last:
@@ -404,6 +409,7 @@ def handle_text(chat_id, text, user_id=None):
         return (
             "No locker checked yet.\n\n" + locker_help(),
             None,
+            CONNECT_INLINE,
         )
     if text == BUTTON_ACCOUNTS:
         checked = _checked_accounts.get(str(chat_id), [])
@@ -438,7 +444,7 @@ def handle_text(chat_id, text, user_id=None):
     if command == "/locker":
         if not argument:
             _pending[str(chat_id)] = "code"
-            return locker_help(), None
+            return locker_help(), None, CONNECT_INLINE
         return [(msg, None) for msg in locker_messages(chat_id, argument, user_id)]
 
     if command == "/accounts":
@@ -492,7 +498,8 @@ def handle_text(chat_id, text, user_id=None):
     return check_skin(text)
 
 
-def send_reply(chat_id, text, photo=None):
+def send_reply(chat_id, text, photo=None, markup=None):
+    markup = markup or KEYBOARD
     if photo:
         try:
             telegram(
@@ -501,7 +508,7 @@ def send_reply(chat_id, text, photo=None):
                     "chat_id": chat_id,
                     "photo": photo,
                     "caption": text[:1024],
-                    "reply_markup": KEYBOARD,
+                    "reply_markup": markup,
                 },
             )
             return
@@ -509,7 +516,7 @@ def send_reply(chat_id, text, photo=None):
             pass  # fall back to plain text below
     telegram(
         "sendMessage",
-        {"chat_id": chat_id, "text": text[:4096], "reply_markup": KEYBOARD},
+        {"chat_id": chat_id, "text": text[:4096], "reply_markup": markup},
     )
 
 
@@ -536,8 +543,10 @@ def handle_update(update):
             )
         except Exception:
             pass
-    for text, photo in replies:
-        send_reply(chat_id, text, photo)
+    for reply in replies:
+        text, photo = reply[0], reply[1]
+        markup = reply[2] if len(reply) > 2 else None
+        send_reply(chat_id, text, photo, markup)
 
 
 def check_watches():
