@@ -537,7 +537,7 @@ def make_locker_image(display_name, skin_details, label="Skins", show_date=True)
 
     count = len(skin_details)
     cols = 31 if count > 300 else 20 if count > 100 else 12
-    tile, header_h, footer_h = 96, 104, 92
+    tile, header_h, footer_h = 96, 104, 112
     rows = (count + cols - 1) // cols
     width = cols * tile
     img = Image.new(
@@ -545,11 +545,34 @@ def make_locker_image(display_name, skin_details, label="Skins", show_date=True)
     )
     draw = ImageDraw.Draw(img)
 
-    def font(size):
+    font_path = "/tmp/locker_font.ttf"
+    if not os.path.exists(font_path):
         try:
-            return ImageFont.load_default(size=size)
+            req = urllib.request.Request(
+                "https://github.com/google/fonts/raw/main/ofl/oswald/"
+                "Oswald%5Bwght%5D.ttf",
+                headers={"User-Agent": "fortnite-skin-checker/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=20) as r:
+                with open(font_path, "wb") as f:
+                    f.write(r.read())
         except Exception:
-            return ImageFont.load_default()
+            pass
+
+    def font(size):
+        # Bold condensed, like the writing on Raika's posters.
+        try:
+            loaded = ImageFont.truetype(font_path, size)
+            try:
+                loaded.set_variation_by_axes([700])
+            except Exception:
+                pass
+            return loaded
+        except Exception:
+            try:
+                return ImageFont.load_default(size=size)
+            except Exception:
+                return ImageFont.load_default()
 
     # Header: big count, label underneath, like Raika's poster.
     draw.text((70, 8), f"{count}", fill=(255, 255, 255), font=font(52))
@@ -613,7 +636,7 @@ def make_locker_image(display_name, skin_details, label="Skins", show_date=True)
 
         # Name bottom-left, white with shadow, shrinking to fit.
         name = (cosmetic.get("name") or "?").upper()
-        size = 13
+        size = 16
         while size > 8 and draw.textlength(name, font=font(size)) > tile - 6:
             size -= 1
         draw.text(
