@@ -273,6 +273,69 @@ def epic_exchange_code(code):
         return json.loads(r.read().decode("utf-8"))
 
 
+# Fortnite Switch client: the one Epic allows device-code sign-in for.
+EPIC_SWITCH_CLIENT_ID = "98f7e42c2e3a4f86a74eb43fbb41ed39"
+EPIC_SWITCH_CLIENT_SECRET = "0a2449a2-001a-451e-afec-3e812901c4d7"
+EPIC_DEVICE_AUTH_URL = (
+    "https://account-public-service-prod.ol.epicgames.com"
+    "/account/api/oauth/deviceAuthorization"
+)
+
+
+def _epic_form(url, fields, authorization):
+    req = urllib.request.Request(
+        url,
+        data=urllib.parse.urlencode(fields).encode(),
+        headers={
+            "Authorization": authorization,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "fortnite-skin-checker/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def epic_device_login_start():
+    """Start Epic device sign-in. Returns (device_code, user_code, link)."""
+    basic = base64.b64encode(
+        f"{EPIC_SWITCH_CLIENT_ID}:{EPIC_SWITCH_CLIENT_SECRET}".encode()
+    ).decode()
+    client = _epic_form(
+        EPIC_TOKEN_URL, {"grant_type": "client_credentials"}, f"Basic {basic}"
+    )
+    device = _epic_form(
+        EPIC_DEVICE_AUTH_URL,
+        {"prompt": "login"},
+        f"bearer {client['access_token']}",
+    )
+    user_code = device["user_code"]
+    link = f"https://www.epicgames.com/id/activate?userCode={user_code}"
+    return device["device_code"], user_code, link
+
+
+def epic_device_login_poll(device_code, timeout=600):
+    """Wait for the user to approve on Epic's site. Returns a session."""
+    basic = base64.b64encode(
+        f"{EPIC_SWITCH_CLIENT_ID}:{EPIC_SWITCH_CLIENT_SECRET}".encode()
+    ).decode()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(5)
+        try:
+            return _epic_form(
+                EPIC_TOKEN_URL,
+                {"grant_type": "device_code", "device_code": device_code},
+                f"Basic {basic}",
+            )
+        except urllib.error.HTTPError as error:
+            body = error.read().decode("utf-8", "replace")
+            if "authorization_pending" in body or "slow_down" in body:
+                continue
+            raise
+    raise TimeoutError("device login timed out")
+
+
 def epic_query_profile(access_token, account_id, profile_id):
     url = (
         EPIC_PROFILE_URL.format(account_id=account_id)
@@ -558,6 +621,10 @@ def locker_messages(chat_id, code, user_id=None):
             "That code didn't work — they expire fast and only work once.\n"
             "Get a fresh one and send it straight away:\n" + EPIC_AUTH_CODE_URL
         ]
+    return locker_from_session(chat_id, session)
+
+
+def locker_from_session(chat_id, session):
     access_token = session.get("access_token", "")
     account_id = session.get("account_id", "")
     display_name = session.get("displayName") or "Epic account"
@@ -664,6 +731,51 @@ def locker_replies(chat_id, code, user_id=None):
     return [(msg, None) for msg in messages]
 
 
+def _device_login_thread(chat_id, device_code, user_id):
+    try:
+        session = epic_device_login_poll(device_code)
+    except Exception:
+        send_reply(
+            chat_id,
+            "That login link expired or was cancelled.\n"
+            "Tap 🔎 Check account to get a new one.",
+            None,
+        )
+        return
+    send_reply(chat_id, "✅ Logged in — checking your locker…", None)
+    for reply in locker_from_session(chat_id, session):
+        send_reply(
+            chat_id, reply[0], reply[1],
+            reply[2] if len(reply) > 2 else None,
+            reply[3] if len(reply) > 3 else None,
+            reply[4] if len(reply) > 4 else None,
+        )
+
+
+def start_device_login(chat_id, user_id=None):
+    if ALLOWED_USER_ID and str(user_id or chat_id) != ALLOWED_USER_ID:
+        return [("This bot is private — only its owner can check lockers.", None)]
+    try:
+        device_code, user_code, link = epic_device_login_start()
+    except Exception as error:
+        print("Device login start failed:", error, flush=True)
+        _pending[str(chat_id)] = "code"
+        return [(locker_help(), None, CONNECT_INLINE)]
+    threading.Thread(
+        target=_device_login_thread,
+        args=(chat_id, device_code, user_id),
+        daemon=True,
+    ).start()
+    text = (
+        "🔗 Open the link to log in to your profile\n"
+        f"{link}\n\n"
+        "Sign in on Epic and approve — I'll check your locker "
+        "automatically. The link works for 10 minutes."
+    )
+    inline = {"inline_keyboard": [[{"text": "🔗 Log in to Epic", "url": link}]]}
+    return [(text, None, inline)]
+
+
 def locker_help():
     return (
         "Check your own account's locker — never send your password.\n\n"
@@ -687,16 +799,13 @@ def handle_text(chat_id, text, user_id=None):
     # Buttons send their label as a message.
     if text == BUTTON_CONNECT:
         _pending[str(chat_id)] = "code"
-        return locker_help(), None, CONNECT_INLINE
+        return start_device_login(chat_id, user_id)
     if text == BUTTON_LOCKER:
         last = _last_locker.get(str(chat_id))
         if last:
             return list(last)
-        _pending[str(chat_id)] = "code"
-        return (
-            "No locker checked yet.\n\n" + locker_help(),
-            None,
-            CONNECT_INLINE,
+        return [("No locker checked yet.", None)] + start_device_login(
+            chat_id, user_id
         )
     if text == BUTTON_ACCOUNTS:
         checked = _checked_accounts.get(str(chat_id), [])
@@ -736,7 +845,7 @@ def handle_text(chat_id, text, user_id=None):
     if command == "/locker":
         if not argument:
             _pending[str(chat_id)] = "code"
-            return locker_help(), None, CONNECT_INLINE
+            return start_device_login(chat_id, user_id)
         return locker_replies(chat_id, argument, user_id)
 
     if command == "/accounts":
