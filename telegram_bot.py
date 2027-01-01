@@ -190,6 +190,46 @@ _checked_accounts = {}  # chat_id -> [summary lines], no tokens kept
 _last_locker = {}  # chat_id -> reply tuples from the last check
 _locker_result = {}  # chat_id -> replies from the check just run, or None
 _pending = {}  # chat_id -> "code" or "watch", what the next message is
+_settings = {}  # chat_id -> {hide_date, zip, categories}
+_check_counts = {}  # display name -> times checked here
+
+
+def user_settings(chat_id):
+    return _settings.setdefault(
+        str(chat_id),
+        {"hide_date": False, "zip": True, "categories": True},
+    )
+
+
+def main_menu():
+    return {
+        "inline_keyboard": [
+            [{"text": "🔎 Check account", "callback_data": "check"}],
+            [
+                {"text": "🎒 My locker", "callback_data": "locker"},
+                {"text": "👤 Profile", "callback_data": "profile"},
+            ],
+            [
+                {"text": "🛍️ Item shop", "callback_data": "shop"},
+                {"text": "👀 Watch a skin", "callback_data": "watch"},
+            ],
+            [{"text": "⚙️ Settings", "callback_data": "settings"}],
+        ]
+    }
+
+
+def settings_menu(chat_id):
+    s = user_settings(chat_id)
+    def mark(value):
+        return "✅" if value else "❌"
+    return {
+        "inline_keyboard": [
+            [{"text": f"{mark(not s['hide_date'])} Show date on picture", "callback_data": "set:hide_date"}],
+            [{"text": f"{mark(s['categories'])} Pictures for every item type", "callback_data": "set:categories"}],
+            [{"text": f"{mark(s['zip'])} All pictures in a ZIP", "callback_data": "set:zip"}],
+            [{"text": "⬅️ Back", "callback_data": "menu"}],
+        ]
+    }
 
 
 def cosmetics_by_id():
@@ -288,7 +328,7 @@ TYPE_LABELS = [
 ]
 
 
-def summarise_locker(display_name, athena, common_core):
+def summarise_locker(display_name, athena, common_core, campaign=None):
     """Return (summary, [skin names], counts, [skin cosmetic dicts])."""
     catalog = {}
     try:
@@ -325,10 +365,18 @@ def summarise_locker(display_name, athena, common_core):
     skin_details = [cosmetic for _, _, cosmetic in outfit_items]
     counts = {kind: len(items) for kind, items in by_type.items()}
 
-    lines = [
-        f"👤 Account: {display_name}",
-        f"🎒 Skins: {counts.get('outfit', 0)}",
-    ]
+    attrs = {}
+    try:
+        attrs = athena["profileChanges"][0]["profile"]["stats"]["attributes"]
+    except Exception:
+        pass
+    lines = [f"👤 Account: {display_name}"]
+    level = attrs.get("accountLevel") or attrs.get("level")
+    if level:
+        lines.append(f"⭐ Account level: {level}")
+    if attrs.get("season_num"):
+        lines.append(f"🏆 Season: {attrs['season_num']}")
+    lines.append(f"🎒 Skins: {counts.get('outfit', 0)}")
     if vbucks:
         lines.append(f"💰 V-Bucks: {vbucks:,}")
     for kind, label in TYPE_LABELS:
@@ -340,9 +388,28 @@ def summarise_locker(display_name, athena, common_core):
     )
     if other:
         lines.append(f"• Other cosmetics: {other}")
+    # Save the World, if the account has it.
+    if campaign:
+        try:
+            c_attrs = campaign["profileChanges"][0]["profile"]["stats"]["attributes"]
+            c_items = profile_items(campaign)
+            founder = any("founder" in (i.get("templateId", "").lower()) for i in c_items.values())
+            stw = []
+            if c_attrs.get("level"):
+                stw.append(f"level {c_attrs['level']}")
+            if founder:
+                stw.append("Founder's Pack ✅")
+            if stw:
+                lines.append("🧟 Save the World: " + ", ".join(stw))
+        except Exception:
+            pass
     lines.append(f"📅 Checked: {time.strftime('%d %B %Y', time.gmtime())}")
     lines.append(BOT_HANDLE)
-    return "\n".join(lines), skins, counts, skin_details
+    by_type_details = {
+        kind: [c for _, _, c in sorted(items, key=lambda x: (x[0], x[1]))]
+        for kind, items in by_type.items()
+    }
+    return "\n".join(lines), skins, counts, skin_details, by_type_details
 
 
 def chunk_lines(header, lines, limit=3500):
@@ -387,7 +454,7 @@ def _download_icon(url):
     return data
 
 
-def make_locker_image(display_name, skin_details):
+def make_locker_image(display_name, skin_details, label="Skins", show_date=True):
     """Grid image of all skins, rarest first, like a locker poster."""
     import io
     from concurrent.futures import ThreadPoolExecutor
@@ -411,8 +478,10 @@ def make_locker_image(display_name, skin_details):
             return ImageFont.load_default()
 
     draw.text((18, 10), f"{len(skin_details)}", fill=(255, 255, 255), font=font(44))
-    draw.text((18, 58), "Skins", fill=(200, 200, 200), font=font(24))
-    right = f"{display_name}\n{time.strftime('%d %B %Y', time.gmtime())}"
+    draw.text((18, 58), label, fill=(200, 200, 200), font=font(24))
+    right = display_name
+    if show_date:
+        right += f"\n{time.strftime('%d %B %Y', time.gmtime())}"
     draw.multiline_text(
         (cols * tile_w - 18, 16), right, fill=(220, 220, 220),
         font=font(22), anchor="ra", align="right",
@@ -500,15 +569,21 @@ def locker_messages(chat_id, code, user_id=None):
             )
         except Exception:
             common_core = {}
+        try:
+            campaign = epic_query_profile(access_token, account_id, "campaign")
+        except Exception:
+            campaign = None
     except Exception:
         return ["Epic wouldn't let me read that locker. Try a fresh code."]
     finally:
         if access_token:
             epic_kill_session(access_token)
 
-    summary, skins, counts, skin_details = summarise_locker(
-        display_name, athena, common_core
+    summary, skins, counts, skin_details, by_type = summarise_locker(
+        display_name, athena, common_core, campaign
     )
+    _check_counts[display_name] = _check_counts.get(display_name, 0) + 1
+    summary += f"\n🔁 Checked here: {_check_counts[display_name]} time(s)"
     _checked_accounts.setdefault(str(chat_id), []).append(
         f"{display_name} — {counts.get('outfit', 0)} skins"
     )
@@ -519,16 +594,57 @@ def locker_messages(chat_id, code, user_id=None):
 
     messages = chunk_lines(summary + f"\n\nAll {len(skins)} skins:", skins)
     replies = [(summary, None)]
+    settings = user_settings(chat_id)
+    safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", display_name)
     try:
-        image = make_locker_image(display_name, skin_details)
-        safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", display_name)
+        categories = [("outfit", "Skins")]
+        if settings["categories"]:
+            categories += [
+                ("backpack", "Back blings"), ("pickaxe", "Pickaxes"),
+                ("emote", "Emotes"), ("glider", "Gliders"),
+                ("wrap", "Wraps"),
+            ]
+        pictures = []
+        for kind, label in categories:
+            details = by_type.get(kind) or []
+            if not details:
+                continue
+            image = make_locker_image(
+                display_name, details, label,
+                show_date=not settings["hide_date"],
+            )
+            filename = f"{safe_name}_{label.replace(' ', '_').lower()}.jpg"
+            pictures.append((filename, image))
+            replies.append(
+                (
+                    f"🎒 {display_name} — {len(details)} {label.lower()}\n{BOT_HANDLE}",
+                    None, None, image, filename,
+                )
+            )
+        if settings["zip"] and len(pictures) > 1:
+            import io
+            import zipfile
+
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+                for filename, image in pictures:
+                    zf.writestr(filename, image)
+            replies.append(
+                (
+                    f"📦 All locker pictures — {display_name}",
+                    None, None, buffer.getvalue(), f"{safe_name}_locker.zip",
+                )
+            )
+        top = ", ".join(skins[:10])
         replies.append(
             (
-                f"🎒 {display_name} — {len(skins)} skins\n@brenzski_checkbot",
+                "📝 Description\n"
+                f"{display_name} | {len(skins)} skins | "
+                f"{counts.get('backpack', 0)} back blings | "
+                f"{counts.get('pickaxe', 0)} pickaxes | "
+                f"{counts.get('emote', 0)} emotes\n"
+                f"Top skins: {top}\n{BOT_HANDLE}",
                 None,
-                None,
-                image,
-                f"{safe_name}_locker.jpg",
             )
         )
     except Exception as error:
@@ -593,7 +709,7 @@ def handle_text(chat_id, text, user_id=None):
         _pending[str(chat_id)] = "watch"
         return "Send me the skin name to watch, like: Renegade Raider", None
     elif text == BUTTON_HELP:
-        return SETTINGS, None
+        return SETTINGS, None, settings_menu(chat_id)
 
     # A message we asked for: an Epic code or a skin to watch.
     pending = _pending.pop(str(chat_id), None)
@@ -606,8 +722,13 @@ def handle_text(chat_id, text, user_id=None):
     command = parts[0].lower().split("@")[0]
     argument = parts[1].strip() if len(parts) > 1 else ""
 
-    if command in ("/start", "/help"):
-        return "🔥 Brenzski CheckBot\nFortnite locker checker — @brenzski_checkbot\n\n" + HELP, None
+    if command in ("/start", "/help", "/menu"):
+        return (
+            "🔥 Brenzski CheckBot\n"
+            "Fortnite locker checker — @brenzski_checkbot\n\n" + HELP,
+            None,
+            main_menu(),
+        )
 
     if command == "/myid":
         return f"Your Telegram user ID is {user_id or chat_id}", None
@@ -684,7 +805,7 @@ def send_document(chat_id, filename, data, caption):
     parts.append(
         f"--{boundary}\r\nContent-Disposition: form-data; "
         f'name="document"; filename="{filename}"\r\n'
-        "Content-Type: image/jpeg\r\n\r\n".encode()
+        f"Content-Type: {'application/zip' if filename.endswith('.zip') else 'image/jpeg'}\r\n\r\n".encode()
         + data
         + b"\r\n"
     )
@@ -723,7 +844,57 @@ def send_reply(chat_id, text, photo=None, markup=None, document=None, filename=N
     )
 
 
+def handle_callback(callback):
+    chat_id = ((callback.get("message") or {}).get("chat") or {}).get("id")
+    user_id = (callback.get("from") or {}).get("id")
+    data = callback.get("data") or ""
+    try:
+        telegram("answerCallbackQuery", {"callback_query_id": callback.get("id")})
+    except Exception:
+        pass
+    if chat_id is None:
+        return
+    if data.startswith("set:"):
+        key = data.split(":", 1)[1]
+        settings = user_settings(chat_id)
+        if key in settings:
+            settings[key] = not settings[key]
+        replies = [(SETTINGS, None, settings_menu(chat_id))]
+    elif data == "menu":
+        replies = [("🔥 Brenzski CheckBot\n\n" + HELP, None, main_menu())]
+    elif data == "settings":
+        replies = [(SETTINGS, None, settings_menu(chat_id))]
+    elif data == "profile":
+        checked = _checked_accounts.get(str(chat_id), [])
+        text = (
+            f"👤 Profile\nTelegram ID: {user_id}\n"
+            f"Accounts checked: {len(checked)}"
+        )
+        if checked:
+            text += "\n" + "\n".join(checked)
+        replies = [(text, None, main_menu())]
+    else:
+        button = {
+            "check": BUTTON_CONNECT, "locker": BUTTON_LOCKER,
+            "shop": BUTTON_SHOP, "watch": BUTTON_WATCH,
+        }.get(data)
+        if not button:
+            return
+        result = handle_text(chat_id, button, user_id)
+        replies = [result] if isinstance(result, tuple) else result
+    for reply in replies:
+        send_reply(
+            chat_id, reply[0], reply[1],
+            reply[2] if len(reply) > 2 else None,
+            reply[3] if len(reply) > 3 else None,
+            reply[4] if len(reply) > 4 else None,
+        )
+
+
 def handle_update(update):
+    if update.get("callback_query"):
+        handle_callback(update["callback_query"])
+        return
     message = update.get("message") or {}
     chat_id = (message.get("chat") or {}).get("id")
     if chat_id is None or "text" not in message:
