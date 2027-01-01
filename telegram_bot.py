@@ -89,7 +89,8 @@ KEYBOARD = {
 # Inline URL button: one tap opens Epic's sign-in/code page.
 CONNECT_INLINE = {
     "inline_keyboard": [
-        [{"text": "🔗 Open Epic login", "url": EPIC_AUTH_CODE_URL}]
+        [{"text": "1️⃣ Sign in to Epic", "url": "https://accounts.epicgames.com/login"}],
+        [{"text": "2️⃣ Get my code", "url": EPIC_AUTH_CODE_URL}],
     ]
 }
 
@@ -381,10 +382,11 @@ def locker_messages(chat_id, code, user_id=None):
 def locker_help():
     return (
         "Check your own account's locker — never send your password.\n\n"
-        "1. Tap 🔗 Open Epic login below\n"
-        "2. Sign in to Epic if it asks\n"
-        "3. Copy the long authorizationCode it shows\n"
-        "4. Come back here and paste it fast — just the code on its own\n\n"
+        "1. Tap 1️⃣ Sign in to Epic below and sign in\n"
+        "2. Come back here and tap 2️⃣ Get my code\n"
+        "3. Copy the long authorizationCode it shows "
+        "(if it says null, you're not signed in yet — do step 1)\n"
+        "4. Paste the code here fast — just the code on its own\n\n"
         "The code expires in a few minutes and works once. "
         "I read the locker once, don't save your login, and end the "
         "Epic session. Tap Connect account again for each account."
