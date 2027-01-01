@@ -65,13 +65,27 @@ EPIC_PROFILE_URL = (
     "/fortnite/api/game/v2/profile/{account_id}/client/QueryProfile"
 )
 HELP = (
+    "Tap a button below, or send a skin name like: Renegade Raider\n\n"
     "/locker - check all the skins on your own Epic account\n"
     "/shop - outfits in today's Item Shop\n"
-    "/watch <skin> - I message you when it's in the shop\n"
-    "/unwatch <skin> - stop watching\n"
-    "/mywatch - your watch list\n\n"
-    "Or just send a skin name, like: Renegade Raider"
+    "/watch <skin> - I message you when it's in the shop"
 )
+
+BUTTON_CONNECT = "🔗 Connect account"
+BUTTON_LOCKER = "🎒 My locker"
+BUTTON_ACCOUNTS = "👥 Accounts checked"
+BUTTON_SHOP = "🛍️ Today's shop"
+BUTTON_WATCH = "👀 Watch a skin"
+BUTTON_HELP = "❓ Help"
+KEYBOARD = {
+    "keyboard": [
+        [{"text": BUTTON_CONNECT}, {"text": BUTTON_LOCKER}],
+        [{"text": BUTTON_ACCOUNTS}, {"text": BUTTON_SHOP}],
+        [{"text": BUTTON_WATCH}, {"text": BUTTON_HELP}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
 
 
 def get_json(url, timeout=20):
@@ -154,6 +168,8 @@ def save_watches(watches):
 
 _cosmetics_cache = None
 _checked_accounts = {}  # chat_id -> [summary lines], no tokens kept
+_last_locker = {}  # chat_id -> [message texts] from the last check
+_pending = {}  # chat_id -> "code" or "watch", what the next message is
 
 
 def cosmetics_by_id():
@@ -349,8 +365,11 @@ def locker_messages(chat_id, code, user_id=None):
         f"{display_name} — {counts.get('outfit', 0)} skins"
     )
     if not skins:
-        return [summary + "\n\nNo skins found on this account."]
-    return chunk_lines(summary + f"\n\nAll {len(skins)} skins:", skins)
+        messages = [summary + "\n\nNo skins found on this account."]
+    else:
+        messages = chunk_lines(summary + f"\n\nAll {len(skins)} skins:", skins)
+    _last_locker[str(chat_id)] = messages
+    return messages
 
 
 def locker_help():
@@ -360,8 +379,7 @@ def locker_help():
         "2. Open this link in the same browser:\n"
         f"{EPIC_AUTH_CODE_URL}\n"
         "3. Copy the long authorizationCode it shows\n"
-        "4. Send it here fast, like:\n"
-        "/locker YOURCODE\n\n"
+        "4. Paste it here fast — just the code on its own\n\n"
         "The code expires in a few minutes and works once. "
         "I read the locker once, don't save your login, and end the "
         "Epic session. Repeat with /locker for each of your accounts."
@@ -373,6 +391,39 @@ def handle_text(chat_id, text, user_id=None):
     text = (text or "").strip()
     if not text:
         return HELP, None
+
+    # Buttons send their label as a message.
+    if text == BUTTON_CONNECT:
+        _pending[str(chat_id)] = "code"
+        return locker_help(), None
+    if text == BUTTON_LOCKER:
+        last = _last_locker.get(str(chat_id))
+        if last:
+            return [(msg, None) for msg in last]
+        _pending[str(chat_id)] = "code"
+        return (
+            "No locker checked yet.\n\n" + locker_help(),
+            None,
+        )
+    if text == BUTTON_ACCOUNTS:
+        checked = _checked_accounts.get(str(chat_id), [])
+        if not checked:
+            return "No accounts checked yet. Tap 🔗 Connect account.", None
+        return "Accounts checked:\n" + "\n".join(checked), None
+    if text == BUTTON_SHOP:
+        text = "/shop"
+    elif text == BUTTON_WATCH:
+        _pending[str(chat_id)] = "watch"
+        return "Send me the skin name to watch, like: Renegade Raider", None
+    elif text == BUTTON_HELP:
+        return HELP, None
+
+    # A message we asked for: an Epic code or a skin to watch.
+    pending = _pending.pop(str(chat_id), None)
+    if pending == "code" and not text.startswith("/"):
+        return [(msg, None) for msg in locker_messages(chat_id, text, user_id)]
+    if pending == "watch" and not text.startswith("/"):
+        text = "/watch " + text
 
     parts = text.split(maxsplit=1)
     command = parts[0].lower().split("@")[0]
@@ -386,6 +437,7 @@ def handle_text(chat_id, text, user_id=None):
 
     if command == "/locker":
         if not argument:
+            _pending[str(chat_id)] = "code"
             return locker_help(), None
         return [(msg, None) for msg in locker_messages(chat_id, argument, user_id)]
 
@@ -443,11 +495,22 @@ def handle_text(chat_id, text, user_id=None):
 def send_reply(chat_id, text, photo=None):
     if photo:
         try:
-            telegram("sendPhoto", {"chat_id": chat_id, "photo": photo, "caption": text[:1024]})
+            telegram(
+                "sendPhoto",
+                {
+                    "chat_id": chat_id,
+                    "photo": photo,
+                    "caption": text[:1024],
+                    "reply_markup": KEYBOARD,
+                },
+            )
             return
         except Exception:
             pass  # fall back to plain text below
-    telegram("sendMessage", {"chat_id": chat_id, "text": text[:4096]})
+    telegram(
+        "sendMessage",
+        {"chat_id": chat_id, "text": text[:4096], "reply_markup": KEYBOARD},
+    )
 
 
 def handle_update(update):
@@ -456,11 +519,16 @@ def handle_update(update):
     if chat_id is None or "text" not in message:
         return
     user_id = (message.get("from") or {}).get("id")
+    was_code = _pending.get(str(chat_id)) == "code" and not message[
+        "text"
+    ].strip().startswith("/")
     replies = handle_text(chat_id, message["text"], user_id)
     if isinstance(replies, tuple):
         replies = [replies]
     # Best effort: remove the message containing a one-time Epic code.
-    if message["text"].strip().lower().startswith("/locker ") and message.get("message_id"):
+    if (
+        was_code or message["text"].strip().lower().startswith("/locker ")
+    ) and message.get("message_id"):
         try:
             telegram(
                 "deleteMessage",
