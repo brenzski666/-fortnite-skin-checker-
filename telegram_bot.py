@@ -517,20 +517,31 @@ def _download_icon(url):
     return data
 
 
+def _hex_rgb(value):
+    value = (value or "").lstrip("#")
+    if len(value) >= 6:
+        try:
+            return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+        except ValueError:
+            pass
+    return None
+
+
 def make_locker_image(display_name, skin_details, label="Skins", show_date=True):
-    """Grid image of all skins, rarest first, like a locker poster."""
+    """Raika-style locker poster: gradient rarity tiles, count header,
+    submitted-by footer."""
     import io
     from concurrent.futures import ThreadPoolExecutor
 
     from PIL import Image, ImageDraw, ImageFont
 
-    cols = 25 if len(skin_details) > 300 else 15
-    tile_w, tile_h, header_h, footer_h = 110, 134, 92, 46
-    rows = (len(skin_details) + cols - 1) // cols
+    count = len(skin_details)
+    cols = 31 if count > 300 else 20 if count > 100 else 12
+    tile, header_h, footer_h = 96, 104, 92
+    rows = (count + cols - 1) // cols
+    width = cols * tile
     img = Image.new(
-        "RGB",
-        (cols * tile_w, header_h + rows * tile_h + footer_h),
-        (10, 10, 12),
+        "RGB", (width, header_h + rows * tile + footer_h), (5, 5, 8)
     )
     draw = ImageDraw.Draw(img)
 
@@ -540,69 +551,91 @@ def make_locker_image(display_name, skin_details, label="Skins", show_date=True)
         except Exception:
             return ImageFont.load_default()
 
-    draw.text((18, 10), f"{len(skin_details)}", fill=(255, 255, 255), font=font(44))
-    draw.text((18, 58), label, fill=(200, 200, 200), font=font(24))
-    right = display_name
-    if show_date:
-        right += f"\n{time.strftime('%d %B %Y', time.gmtime())}"
-    draw.multiline_text(
-        (cols * tile_w - 18, 16), right, fill=(220, 220, 220),
-        font=font(22), anchor="ra", align="right",
+    # Header: big count, label underneath, like Raika's poster.
+    draw.text((70, 8), f"{count}", fill=(255, 255, 255), font=font(52))
+    draw.text((72, 64), label, fill=(235, 235, 235), font=font(28))
+    draw.line([(58, 10), (58, 94)], fill=(120, 120, 130), width=3)
+    # Simple shirt glyph left of the count.
+    draw.polygon(
+        [(14, 34), (30, 20), (42, 20), (54, 34), (46, 44),
+         (46, 78), (22, 78), (22, 44)],
+        fill=(240, 240, 240),
     )
 
     urls = []
     for cosmetic in skin_details:
         images = cosmetic.get("images") or {}
-        urls.append(images.get("smallIcon") or images.get("icon"))
+        urls.append(images.get("icon") or images.get("smallIcon"))
     with ThreadPoolExecutor(max_workers=16) as pool:
         icons = list(pool.map(lambda u: _download_icon(u) if u else None, urls))
 
-    name_font = font(11)
-    for index, (cosmetic, icon_data) in enumerate(zip(skin_details, icons)):
-        x = (index % cols) * tile_w
-        y = header_h + (index // cols) * tile_h
-        rarity = (cosmetic.get("rarity") or {}).get("value", "")
-        color = RARITY_COLORS.get(rarity, (100, 100, 110))
-        draw.rectangle([x, y, x + tile_w - 1, y + tile_h - 1], fill=color)
-        if icon_data:
+    # One gradient strip per colour pair, reused across tiles.
+    gradients = {}
+
+    def gradient(top, bottom):
+        key = (top, bottom)
+        if key not in gradients:
+            strip = Image.new("RGB", (1, tile))
+            for y in range(tile):
+                f = y / max(tile - 1, 1)
+                strip.putpixel((0, y), tuple(
+                    int(top[i] + (bottom[i] - top[i]) * f) for i in range(3)
+                ))
+            gradients[key] = strip.resize((tile, tile))
+        return gradients[key]
+
+    for index, cosmetic in enumerate(skin_details):
+        x = (index % cols) * tile
+        y = header_h + (index // cols) * tile
+        series = cosmetic.get("series") or {}
+        colours = [_hex_rgb(c) for c in (series.get("colors") or [])]
+        colours = [c for c in colours if c]
+        if len(colours) >= 2:
+            top, bottom = colours[0], colours[-1]
+        else:
+            rarity = ((cosmetic.get("rarity") or {}).get("value") or "").lower()
+            base = RARITY_COLORS.get(rarity, (90, 90, 100))
+            top = tuple(min(255, int(c * 1.35) + 25) for c in base)
+            bottom = tuple(int(c * 0.45) for c in base)
+        img.paste(gradient(top, bottom), (x, y))
+
+        if icons[index]:
             try:
-                icon = Image.open(io.BytesIO(icon_data)).convert("RGBA")
-                icon.thumbnail((tile_w, tile_h - 26))
+                icon = Image.open(io.BytesIO(icons[index])).convert("RGBA")
+                icon.thumbnail((tile, tile))
                 img.paste(
                     icon,
-                    (x + (tile_w - icon.width) // 2, y + (tile_h - 26 - icon.height) // 2),
+                    (x + (tile - icon.width) // 2, y + tile - icon.height),
                     icon,
                 )
             except Exception:
                 pass
-        name = (cosmetic.get("name") or "").upper()
-        # Fit the name on up to two lines at the bottom of the tile.
-        words, lines, line = name.split(), [], ""
-        for word in words:
-            trial = f"{line} {word}".strip()
-            if draw.textlength(trial, font=name_font) <= tile_w - 6:
-                line = trial
-            else:
-                lines.append(line)
-                line = word
-        if line:
-            lines.append(line)
-        lines = lines[:2]
-        draw.rectangle([x, y + tile_h - 26, x + tile_w - 1, y + tile_h - 1], fill=(0, 0, 0))
-        for i, text_line in enumerate(lines):
-            draw.text(
-                (x + tile_w / 2, y + tile_h - 24 + i * 12), text_line,
-                fill=(255, 255, 255), font=name_font, anchor="ma",
-            )
 
-    draw.text(
-        (18, header_h + rows * tile_h + 10),
-        f"Submitted by: {BOT_HANDLE}",
-        fill=(255, 255, 255),
-        font=font(22),
+        # Name bottom-left, white with shadow, shrinking to fit.
+        name = (cosmetic.get("name") or "?").upper()
+        size = 13
+        while size > 8 and draw.textlength(name, font=font(size)) > tile - 6:
+            size -= 1
+        draw.text(
+            (x + 4, y + tile - size - 5), name,
+            fill=(255, 255, 255), font=font(size),
+            stroke_width=2, stroke_fill=(0, 0, 0),
+        )
+
+    # Footer: date, submitted by, handle.
+    footer_y = header_h + rows * tile
+    lines = []
+    if show_date:
+        lines.append(time.strftime("%d %B %Y", time.gmtime()))
+    lines.append(f"Submitted By: {display_name}")
+    lines.append(BOT_HANDLE)
+    draw.multiline_text(
+        (16, footer_y + 10), "\n".join(lines),
+        fill=(255, 255, 255), font=font(24), spacing=4,
     )
+
     buffer = io.BytesIO()
-    img.save(buffer, "JPEG", quality=88)
+    img.save(buffer, "JPEG", quality=90)
     return buffer.getvalue()
 
 
