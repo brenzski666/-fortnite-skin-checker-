@@ -1,4 +1,4 @@
-# Fortnite Skin Checker
+# Brenzski CheckBot (@brenzski_checkbot)
 
 A Telegram bot that checks your own Fortnite accounts and shows
 all the skins in the locker, plus V-Bucks and cosmetic counts.

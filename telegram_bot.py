@@ -1,5 +1,5 @@
 """
-Fortnite Skin Checker - Telegram bot (no extra packages needed)
+Brenzski CheckBot (@brenzski_checkbot) - Fortnite locker checker
 
 1. In Telegram, open @BotFather, send /newbot, pick a name and a
    username ending in "bot". BotFather gives you a token.
@@ -64,19 +64,31 @@ EPIC_PROFILE_URL = (
     "https://fortnite-public-service-prod11.ol.epicgames.com"
     "/fortnite/api/game/v2/profile/{account_id}/client/QueryProfile"
 )
+BOT_NAME = "Brenzski CheckBot"
+BOT_HANDLE = "@brenzski_checkbot"
 HELP = (
-    "Tap a button below, or send a skin name like: Renegade Raider\n\n"
-    "/locker - check all the skins on your own Epic account\n"
-    "/shop - outfits in today's Item Shop\n"
-    "/watch <skin> - I message you when it's in the shop"
+    "🔎 Check account — see every skin on your Epic account\n"
+    "🎒 My locker — your last locker picture\n"
+    "👤 My accounts — accounts you've checked\n"
+    "🛍️ Item shop — today's shop\n"
+    "👀 Watch a skin — alert when it's in the shop\n\n"
+    "Or send a skin name, like: Renegade Raider"
+)
+SETTINGS = (
+    "⚙️ Settings\n\n"
+    "🔒 Only check accounts that are yours\n"
+    "🔑 Login uses a one-time Epic code — never your password\n"
+    "🗑️ Your Epic login isn't saved, and the session ends after each check\n"
+    "🎒 Locker pictures show skins rarest first\n\n"
+    f"{BOT_HANDLE}"
 )
 
-BUTTON_CONNECT = "🔗 Connect account"
+BUTTON_CONNECT = "🔎 Check account"
 BUTTON_LOCKER = "🎒 My locker"
-BUTTON_ACCOUNTS = "👥 Accounts checked"
-BUTTON_SHOP = "🛍️ Today's shop"
+BUTTON_ACCOUNTS = "👤 My accounts"
+BUTTON_SHOP = "🛍️ Item shop"
 BUTTON_WATCH = "👀 Watch a skin"
-BUTTON_HELP = "❓ Help"
+BUTTON_HELP = "⚙️ Settings"
 KEYBOARD = {
     "keyboard": [
         [{"text": BUTTON_CONNECT}, {"text": BUTTON_LOCKER}],
@@ -313,18 +325,23 @@ def summarise_locker(display_name, athena, common_core):
     skin_details = [cosmetic for _, _, cosmetic in outfit_items]
     counts = {kind: len(items) for kind, items in by_type.items()}
 
-    lines = [f"🎮 {display_name}"]
+    lines = [
+        f"👤 Account: {display_name}",
+        f"🎒 Skins: {counts.get('outfit', 0)}",
+    ]
     if vbucks:
-        lines.append(f"V-Bucks: {vbucks:,}")
+        lines.append(f"💰 V-Bucks: {vbucks:,}")
     for kind, label in TYPE_LABELS:
-        if counts.get(kind):
-            lines.append(f"{label}: {counts[kind]}")
+        if kind != "outfit" and counts.get(kind):
+            lines.append(f"• {label}: {counts[kind]}")
     other = sum(
         n for kind, n in counts.items()
         if kind not in dict(TYPE_LABELS)
     )
     if other:
-        lines.append(f"Other cosmetics: {other}")
+        lines.append(f"• Other cosmetics: {other}")
+    lines.append(f"📅 Checked: {time.strftime('%d %B %Y', time.gmtime())}")
+    lines.append(BOT_HANDLE)
     return "\n".join(lines), skins, counts, skin_details
 
 
@@ -378,9 +395,13 @@ def make_locker_image(display_name, skin_details):
     from PIL import Image, ImageDraw, ImageFont
 
     cols = 25 if len(skin_details) > 300 else 15
-    tile_w, tile_h, header_h = 110, 134, 92
+    tile_w, tile_h, header_h, footer_h = 110, 134, 92, 46
     rows = (len(skin_details) + cols - 1) // cols
-    img = Image.new("RGB", (cols * tile_w, header_h + rows * tile_h), (10, 10, 12))
+    img = Image.new(
+        "RGB",
+        (cols * tile_w, header_h + rows * tile_h + footer_h),
+        (10, 10, 12),
+    )
     draw = ImageDraw.Draw(img)
 
     def font(size):
@@ -442,6 +463,12 @@ def make_locker_image(display_name, skin_details):
                 fill=(255, 255, 255), font=name_font, anchor="ma",
             )
 
+    draw.text(
+        (18, header_h + rows * tile_h + 10),
+        f"Submitted by: {BOT_HANDLE}",
+        fill=(255, 255, 255),
+        font=font(22),
+    )
     buffer = io.BytesIO()
     img.save(buffer, "JPEG", quality=88)
     return buffer.getvalue()
@@ -497,7 +524,7 @@ def locker_messages(chat_id, code, user_id=None):
         safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", display_name)
         replies.append(
             (
-                f"🎒 {display_name} — {len(skins)} skins",
+                f"🎒 {display_name} — {len(skins)} skins\n@brenzski_checkbot",
                 None,
                 None,
                 image,
@@ -566,7 +593,7 @@ def handle_text(chat_id, text, user_id=None):
         _pending[str(chat_id)] = "watch"
         return "Send me the skin name to watch, like: Renegade Raider", None
     elif text == BUTTON_HELP:
-        return HELP, None
+        return SETTINGS, None
 
     # A message we asked for: an Epic code or a skin to watch.
     pending = _pending.pop(str(chat_id), None)
@@ -580,7 +607,7 @@ def handle_text(chat_id, text, user_id=None):
     argument = parts[1].strip() if len(parts) > 1 else ""
 
     if command in ("/start", "/help"):
-        return "Fortnite Skin Checker\n\n" + HELP, None
+        return "🔥 Brenzski CheckBot\nFortnite locker checker — @brenzski_checkbot\n\n" + HELP, None
 
     if command == "/myid":
         return f"Your Telegram user ID is {user_id or chat_id}", None
@@ -819,7 +846,7 @@ def run_webhook(port):
             self.send_response(200)
             self.end_headers()
             if TOKEN:
-                self.wfile.write(b"Fortnite Skin Checker bot is running.")
+                self.wfile.write(b"Brenzski CheckBot is running.")
             else:
                 self.wfile.write(
                     b"Missing TELEGRAM_BOT_TOKEN. Add it in Render "
