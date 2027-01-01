@@ -509,7 +509,7 @@ def _download_icon(url):
         req = urllib.request.Request(
             url, headers={"User-Agent": "fortnite-skin-checker/1.0"}
         )
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with urllib.request.urlopen(req, timeout=8) as r:
             data = r.read()
     except Exception:
         data = None
@@ -588,7 +588,7 @@ def make_locker_image(display_name, skin_details, label="Skins", show_date=True)
     urls = []
     for cosmetic in skin_details:
         images = cosmetic.get("images") or {}
-        urls.append(images.get("icon") or images.get("smallIcon"))
+        urls.append(images.get("smallIcon") or images.get("icon"))
     with ThreadPoolExecutor(max_workers=32) as pool:
         icons = list(pool.map(lambda u: _download_icon(u) if u else None, urls))
 
@@ -707,7 +707,7 @@ def epic_exchange_session(session):
         return session
 
 
-def locker_from_session(chat_id, session, progress=None):
+def locker_from_session(chat_id, session, progress=None, on_picture=None):
     session = epic_exchange_session(session)
     access_token = session.get("access_token", "")
     account_id = session.get("account_id", "")
@@ -770,12 +770,13 @@ def locker_from_session(chat_id, session, progress=None):
             )
             filename = f"{safe_name}_{label.replace(' ', '_').lower()}.jpg"
             pictures.append((filename, image))
-            replies.append(
-                (
-                    f"🎒 {display_name} — {len(details)} {label.lower()}\n{BOT_HANDLE}",
-                    None, None, image, filename,
-                )
+            reply = (
+                f"🎒 {display_name} — {len(details)} {label.lower()}\n{BOT_HANDLE}",
+                None, None, image, filename,
             )
+            replies.append(reply)
+            if on_picture:
+                on_picture(reply)
         if settings["zip"] and len(pictures) > 1:
             import io
             import zipfile
@@ -784,12 +785,13 @@ def locker_from_session(chat_id, session, progress=None):
             with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
                 for filename, image in pictures:
                     zf.writestr(filename, image)
-            replies.append(
-                (
-                    f"📦 All locker pictures — {display_name}",
-                    None, None, buffer.getvalue(), f"{safe_name}_locker.zip",
-                )
+            reply = (
+                f"📦 All locker pictures — {display_name}",
+                None, None, buffer.getvalue(), f"{safe_name}_locker.zip",
             )
+            replies.append(reply)
+            if on_picture:
+                on_picture(reply)
         top = ", ".join(skins[:10])
         replies.append(
             (
@@ -835,6 +837,9 @@ def _device_login_thread(chat_id, device_code, user_id):
         replies = locker_from_session(
             chat_id, session,
             progress=lambda text: send_reply(chat_id, text, None),
+            on_picture=lambda reply: send_reply(
+                chat_id, reply[0], None, None, reply[3], reply[4]
+            ),
         )
     except Exception as error:
         import traceback
@@ -847,7 +852,8 @@ def _device_login_thread(chat_id, device_code, user_id):
             None,
         )
         return
-    for reply in replies[1:]:  # summary already sent by progress
+    # Summary and pictures already sent as they were made.
+    for reply in [r for r in replies[1:] if len(r) <= 2]:
         send_reply(
             chat_id, reply[0], reply[1],
             reply[2] if len(reply) > 2 else None,
