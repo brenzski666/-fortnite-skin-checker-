@@ -17,16 +17,24 @@ Hosting modes (automatic):
                     e.g. https://my-bot.onrender.com
 
 In Telegram, message your bot:
+  /locker                  how to check your own account's locker
+  /locker <code>           show all skins on that Epic account
   Renegade Raider          check a skin
-  /check Renegade Raider   same thing
   /shop                    outfits in today's Item Shop
   /watch Renegade Raider   get a message when it is in the shop
-  /unwatch Renegade Raider stop watching it
-  /mywatch                 your watch list
+
+Locker login never asks for your Epic password. You sign in on
+epicgames.com yourself and paste a one-time authorization code.
+Only ever check accounts that are yours. The bot reads the locker
+once, does not save the Epic token, and ends the Epic session.
+Optional: set ALLOWED_TELEGRAM_USER_ID to your Telegram user ID
+(send the bot /myid) so only you can use /locker.
 """
 
+import base64
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -36,13 +44,32 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 FORTNITE_API = "https://fortnite-api.com/v2"
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 WATCH_FILE = os.environ.get("WATCH_FILE", "watchlist.json")
+ALLOWED_USER_ID = os.environ.get("ALLOWED_TELEGRAM_USER_ID", "").strip()
+
+# Epic's public Fortnite PC game client (embedded in the game, not a
+# user secret). Used only to exchange the one-time code the account
+# owner pastes after signing in on epicgames.com.
+EPIC_CLIENT_ID = "ec684b8c687f479fadea3cb2ad83f5c6"
+EPIC_CLIENT_SECRET = "e1f31c211f28413186262d37a13fc84d"
+EPIC_AUTH_CODE_URL = (
+    "https://www.epicgames.com/id/api/redirect"
+    f"?clientId={EPIC_CLIENT_ID}&responseType=code"
+)
+EPIC_TOKEN_URL = (
+    "https://account-public-service-prod.ol.epicgames.com"
+    "/account/api/oauth/token"
+)
+EPIC_PROFILE_URL = (
+    "https://fortnite-public-service-prod11.ol.epicgames.com"
+    "/fortnite/api/game/v2/profile/{account_id}/client/QueryProfile"
+)
 HELP = (
-    "Send me a skin name, like:\n"
-    "Renegade Raider\n\n"
+    "/locker - check all the skins on your own Epic account\n"
     "/shop - outfits in today's Item Shop\n"
     "/watch <skin> - I message you when it's in the shop\n"
     "/unwatch <skin> - stop watching\n"
-    "/mywatch - your watch list"
+    "/mywatch - your watch list\n\n"
+    "Or just send a skin name, like: Renegade Raider"
 )
 
 
@@ -124,8 +151,224 @@ def save_watches(watches):
         json.dump(watches, f)
 
 
-def handle_text(chat_id, text):
-    """Return (message_text, photo_url_or_None) for one incoming message."""
+_cosmetics_cache = None
+_checked_accounts = {}  # chat_id -> [summary lines], no tokens kept
+
+
+def cosmetics_by_id():
+    """{lowercase cosmetic id: cosmetic} for naming locker items."""
+    global _cosmetics_cache
+    if _cosmetics_cache is None:
+        data = get_json(f"{FORTNITE_API}/cosmetics/br", timeout=60).get("data", [])
+        _cosmetics_cache = {c["id"].lower(): c for c in data if c.get("id")}
+    return _cosmetics_cache
+
+
+def extract_auth_code(text):
+    """Accept a bare code, the JSON Epic shows, or a pasted URL."""
+    text = (text or "").strip()
+    match = re.search(r'"authorizationCode"\s*:\s*"([A-Za-z0-9]+)"', text)
+    if match:
+        return match.group(1)
+    match = re.search(r"[?&]code=([A-Za-z0-9]+)", text)
+    if match:
+        return match.group(1)
+    return text.split()[0] if text.split() else ""
+
+
+def epic_exchange_code(code):
+    basic = base64.b64encode(
+        f"{EPIC_CLIENT_ID}:{EPIC_CLIENT_SECRET}".encode()
+    ).decode()
+    body = urllib.parse.urlencode(
+        {"grant_type": "authorization_code", "code": code}
+    ).encode()
+    req = urllib.request.Request(
+        EPIC_TOKEN_URL,
+        data=body,
+        headers={
+            "Authorization": f"Basic {basic}",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "fortnite-skin-checker/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def epic_query_profile(access_token, account_id, profile_id):
+    url = (
+        EPIC_PROFILE_URL.format(account_id=account_id)
+        + f"?profileId={profile_id}&rvn=-1"
+    )
+    req = urllib.request.Request(
+        url,
+        data=b"{}",
+        headers={
+            "Authorization": f"bearer {access_token}",
+            "Content-Type": "application/json",
+            "User-Agent": "fortnite-skin-checker/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def epic_kill_session(access_token):
+    try:
+        req = urllib.request.Request(
+            "https://account-public-service-prod.ol.epicgames.com"
+            f"/account/api/oauth/sessions/kill/{access_token}",
+            method="DELETE",
+            headers={"Authorization": f"bearer {access_token}"},
+        )
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception:
+        pass
+
+
+def profile_items(profile_response):
+    try:
+        return profile_response["profileChanges"][0]["profile"]["items"]
+    except Exception:
+        return {}
+
+
+RARITY_ORDER = {
+    "mythic": 0, "exotic": 1, "legendary": 2, "icon": 3,
+    "marvel": 3, "dc": 3, "starwars": 3, "gaminglegends": 3,
+    "epic": 4, "rare": 5, "uncommon": 6, "common": 7,
+}
+TYPE_LABELS = [
+    ("outfit", "Skins"), ("backpack", "Back blings"),
+    ("pickaxe", "Pickaxes"), ("emote", "Emotes"),
+    ("glider", "Gliders"), ("wrap", "Wraps"),
+    ("loadingscreen", "Loading screens"), ("music", "Music"),
+    ("contrail", "Contrails"), ("spray", "Sprays"),
+    ("emoji", "Emojis"), ("toy", "Toys"), ("pet", "Pets"),
+    ("petcarrier", "Pet carriers"), ("sidekick", "Sidekicks"),
+    ("shoe", "Kicks"), ("aura", "Auras"), ("banner", "Banners"),
+]
+
+
+def summarise_locker(display_name, athena, common_core):
+    """Return (summary_text, [skin names rarest first], counts dict)."""
+    catalog = {}
+    try:
+        catalog = cosmetics_by_id()
+    except Exception:
+        pass
+
+    by_type = {}
+    for item in profile_items(athena).values():
+        template = item.get("templateId", "")
+        if ":" not in template:
+            continue
+        cosmetic_id = template.split(":", 1)[1]
+        cosmetic = catalog.get(cosmetic_id.lower())
+        if cosmetic:
+            kind = (cosmetic.get("type") or {}).get("value", "other")
+            name = cosmetic.get("name") or cosmetic_id
+            rarity = (cosmetic.get("rarity") or {}).get("value", "")
+        elif template.startswith("AthenaCharacter:"):
+            kind, name, rarity = "outfit", cosmetic_id, ""
+        else:
+            continue
+        by_type.setdefault(kind, []).append((RARITY_ORDER.get(rarity, 9), name))
+
+    vbucks = 0
+    for item in profile_items(common_core).values():
+        if item.get("templateId", "").startswith("Currency:Mtx"):
+            vbucks += item.get("quantity", 0) or 0
+
+    skins = [name for _, name in sorted(by_type.get("outfit", []))]
+    counts = {kind: len(items) for kind, items in by_type.items()}
+
+    lines = [f"🎮 {display_name}"]
+    if vbucks:
+        lines.append(f"V-Bucks: {vbucks:,}")
+    for kind, label in TYPE_LABELS:
+        if counts.get(kind):
+            lines.append(f"{label}: {counts[kind]}")
+    other = sum(
+        n for kind, n in counts.items()
+        if kind not in dict(TYPE_LABELS)
+    )
+    if other:
+        lines.append(f"Other cosmetics: {other}")
+    return "\n".join(lines), skins, counts
+
+
+def chunk_lines(header, lines, limit=3500):
+    messages, current = [], header
+    for line in lines:
+        if len(current) + len(line) + 1 > limit:
+            messages.append(current)
+            current = line
+        else:
+            current += "\n" + line
+    if current:
+        messages.append(current)
+    return messages
+
+
+def locker_messages(chat_id, code, user_id=None):
+    """Check one Epic account. Returns a list of message texts."""
+    if ALLOWED_USER_ID and str(user_id or chat_id) != ALLOWED_USER_ID:
+        return ["This bot is private — only its owner can check lockers."]
+    code = extract_auth_code(code)
+    if not code:
+        return [locker_help()]
+    try:
+        session = epic_exchange_code(code)
+    except Exception:
+        return [
+            "That code didn't work — they expire fast and only work once.\n"
+            "Get a fresh one and send it straight away:\n" + EPIC_AUTH_CODE_URL
+        ]
+    access_token = session.get("access_token", "")
+    account_id = session.get("account_id", "")
+    display_name = session.get("displayName") or "Epic account"
+    try:
+        athena = epic_query_profile(access_token, account_id, "athena")
+        try:
+            common_core = epic_query_profile(
+                access_token, account_id, "common_core"
+            )
+        except Exception:
+            common_core = {}
+    except Exception:
+        return ["Epic wouldn't let me read that locker. Try a fresh code."]
+    finally:
+        if access_token:
+            epic_kill_session(access_token)
+
+    summary, skins, counts = summarise_locker(display_name, athena, common_core)
+    _checked_accounts.setdefault(str(chat_id), []).append(
+        f"{display_name} — {counts.get('outfit', 0)} skins"
+    )
+    if not skins:
+        return [summary + "\n\nNo skins found on this account."]
+    return chunk_lines(summary + f"\n\nAll {len(skins)} skins:", skins)
+
+
+def locker_help():
+    return (
+        "Check your own account's locker — never send your password.\n\n"
+        "1. Sign in at epicgames.com in your phone browser\n"
+        "2. Open this link in the same browser:\n"
+        f"{EPIC_AUTH_CODE_URL}\n"
+        "3. Copy the long authorizationCode it shows\n"
+        "4. Send it here fast, like:\n"
+        "/locker YOURCODE\n\n"
+        "The code expires in a few minutes and works once. "
+        "I read the locker once, don't save your login, and end the "
+        "Epic session. Repeat with /locker for each of your accounts."
+    )
+
+
+def handle_text(chat_id, text, user_id=None):
+    """Return (text, photo) or a list of (text, photo) replies."""
     text = (text or "").strip()
     if not text:
         return HELP, None
@@ -136,6 +379,20 @@ def handle_text(chat_id, text):
 
     if command in ("/start", "/help"):
         return "Fortnite Skin Checker\n\n" + HELP, None
+
+    if command == "/myid":
+        return f"Your Telegram user ID is {user_id or chat_id}", None
+
+    if command == "/locker":
+        if not argument:
+            return locker_help(), None
+        return [(msg, None) for msg in locker_messages(chat_id, argument, user_id)]
+
+    if command == "/accounts":
+        checked = _checked_accounts.get(str(chat_id), [])
+        if not checked:
+            return "No accounts checked yet. Send /locker to start.", None
+        return "Accounts checked:\n" + "\n".join(checked), None
 
     if command == "/shop":
         try:
@@ -197,8 +454,21 @@ def handle_update(update):
     chat_id = (message.get("chat") or {}).get("id")
     if chat_id is None or "text" not in message:
         return
-    text, photo = handle_text(chat_id, message["text"])
-    send_reply(chat_id, text, photo)
+    user_id = (message.get("from") or {}).get("id")
+    replies = handle_text(chat_id, message["text"], user_id)
+    if isinstance(replies, tuple):
+        replies = [replies]
+    # Best effort: remove the message containing a one-time Epic code.
+    if message["text"].strip().lower().startswith("/locker ") and message.get("message_id"):
+        try:
+            telegram(
+                "deleteMessage",
+                {"chat_id": chat_id, "message_id": message["message_id"]},
+            )
+        except Exception:
+            pass
+    for text, photo in replies:
+        send_reply(chat_id, text, photo)
 
 
 def check_watches():
