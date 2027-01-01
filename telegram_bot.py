@@ -42,7 +42,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 FORTNITE_API = "https://fortnite-api.com/v2"
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+# Remove any spaces/newlines that sneaked in while pasting the token.
+TOKEN = "".join(os.environ.get("TELEGRAM_BOT_TOKEN", "").split())
 WATCH_FILE = os.environ.get("WATCH_FILE", "watchlist.json")
 ALLOWED_USER_ID = os.environ.get("ALLOWED_TELEGRAM_USER_ID", "").strip()
 
@@ -547,7 +548,8 @@ def set_webhook_with_retries(url):
             print("Telegram webhook set.", flush=True)
             return
         except Exception as error:
-            print(f"setWebhook failed (try {attempt + 1}): {error}", flush=True)
+            safe = str(error).replace(TOKEN, "***") if TOKEN else str(error)
+            print(f"setWebhook failed (try {attempt + 1}): {safe}", flush=True)
             time.sleep(5)
     print(
         "Could not set the Telegram webhook. Check TELEGRAM_BOT_TOKEN "
