@@ -1164,6 +1164,24 @@ def set_webhook_with_retries(url):
         try:
             telegram("setWebhook", {"url": url + "/webhook"})
             print("Telegram webhook set.", flush=True)
+            try:
+                telegram("setMyCommands", {"commands": [
+                    {"command": "start", "description": "Open the main menu"},
+                    {"command": "locker", "description": "Check your Epic account locker"},
+                    {"command": "shop", "description": "Today's Item Shop"},
+                    {"command": "check", "description": "Look up a skin"},
+                    {"command": "watch", "description": "Watch a skin for the shop"},
+                    {"command": "mywatch", "description": "Skins you are watching"},
+                    {"command": "accounts", "description": "Accounts you have checked"},
+                    {"command": "menu", "description": "Open the main menu"},
+                    {"command": "help", "description": "Help and buttons"},
+                ]})
+                telegram("setChatMenuButton", {
+                    "menu_button": {"type": "commands"}
+                })
+                print("Telegram commands set.", flush=True)
+            except Exception as error:
+                print("setMyCommands failed:", error, flush=True)
             return
         except Exception as error:
             safe = str(error).replace(TOKEN, "***") if TOKEN else str(error)
