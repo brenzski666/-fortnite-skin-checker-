@@ -540,16 +540,34 @@ def public_url():
     ).rstrip("/")
 
 
-def run_webhook(port):
-    url = public_url()
-    if url:
-        telegram("setWebhook", {"url": url + "/webhook"})
+def set_webhook_with_retries(url):
+    for attempt in range(5):
+        try:
+            telegram("setWebhook", {"url": url + "/webhook"})
+            print("Telegram webhook set.", flush=True)
+            return
+        except Exception as error:
+            print(f"setWebhook failed (try {attempt + 1}): {error}", flush=True)
+            time.sleep(5)
+    print(
+        "Could not set the Telegram webhook. Check TELEGRAM_BOT_TOKEN "
+        "is the full token from @BotFather, with no spaces.",
+        flush=True,
+    )
 
+
+def run_webhook(port):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b"Fortnite Skin Checker bot is running.")
+            if TOKEN:
+                self.wfile.write(b"Fortnite Skin Checker bot is running.")
+            else:
+                self.wfile.write(
+                    b"Missing TELEGRAM_BOT_TOKEN. Add it in Render "
+                    b"Environment settings, then redeploy."
+                )
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length") or 0)
@@ -559,27 +577,40 @@ def run_webhook(port):
             try:
                 handle_update(json.loads(body.decode("utf-8")))
             except Exception as error:
-                print("Webhook error:", error)
+                print("Webhook error:", error, flush=True)
 
         def log_message(self, *args):
             pass
 
-    print(f"Bot webhook listening on port {port}.")
+    print(f"Bot webhook listening on port {port}.", flush=True)
+    if not TOKEN:
+        print(
+            "WARNING: TELEGRAM_BOT_TOKEN is not set. "
+            "Add it in Render Environment settings, then redeploy.",
+            flush=True,
+        )
+    elif public_url():
+        threading.Thread(
+            target=set_webhook_with_retries,
+            args=(public_url(),),
+            daemon=True,
+        ).start()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
 
 
 def main():
+    port = os.environ.get("PORT")
+    if port:
+        threading.Thread(target=watch_loop, daemon=True).start()
+        run_webhook(int(port))
+        return
     if not TOKEN:
         raise SystemExit(
             "Set TELEGRAM_BOT_TOKEN first (the token @BotFather gave you). "
             "Never paste it into this file."
         )
     threading.Thread(target=watch_loop, daemon=True).start()
-    port = os.environ.get("PORT")
-    if port:
-        run_webhook(int(port))
-    else:
-        run_polling()
+    run_polling()
 
 
 if __name__ == "__main__":
