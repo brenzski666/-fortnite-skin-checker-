@@ -589,7 +589,7 @@ def make_locker_image(display_name, skin_details, label="Skins", show_date=True)
     for cosmetic in skin_details:
         images = cosmetic.get("images") or {}
         urls.append(images.get("icon") or images.get("smallIcon"))
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    with ThreadPoolExecutor(max_workers=32) as pool:
         icons = list(pool.map(lambda u: _download_icon(u) if u else None, urls))
 
     # One gradient strip per colour pair, reused across tiles.
@@ -680,7 +680,35 @@ def locker_messages(chat_id, code, user_id=None):
     return locker_from_session(chat_id, session)
 
 
-def locker_from_session(chat_id, session):
+def epic_exchange_session(session):
+    """Swap a device-login (Switch) session for a Fortnite PC session,
+    which is the one allowed to read the locker profile."""
+    try:
+        req = urllib.request.Request(
+            "https://account-public-service-prod.ol.epicgames.com"
+            "/account/api/oauth/exchange",
+            headers={
+                "Authorization": f"bearer {session['access_token']}",
+                "User-Agent": "fortnite-skin-checker/1.0",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=20) as r:
+            code = json.loads(r.read().decode("utf-8"))["code"]
+        basic = base64.b64encode(
+            f"{EPIC_CLIENT_ID}:{EPIC_CLIENT_SECRET}".encode()
+        ).decode()
+        return _epic_form(
+            EPIC_TOKEN_URL,
+            {"grant_type": "exchange_code", "exchange_code": code},
+            f"Basic {basic}",
+        )
+    except Exception as error:
+        print("Session exchange failed, using original:", error, flush=True)
+        return session
+
+
+def locker_from_session(chat_id, session, progress=None):
+    session = epic_exchange_session(session)
     access_token = session.get("access_token", "")
     account_id = session.get("account_id", "")
     display_name = session.get("displayName") or "Epic account"
@@ -711,11 +739,15 @@ def locker_from_session(chat_id, session):
         f"{display_name} — {counts.get('outfit', 0)} skins"
     )
     if not skins:
+        if progress:
+            progress(summary + "\n\nNo skins found on this account.")
         messages = [summary + "\n\nNo skins found on this account."]
         _last_locker[str(chat_id)] = [(messages[0], None)]
         return messages
 
     messages = chunk_lines(summary + f"\n\nAll {len(skins)} skins:", skins)
+    if progress:
+        progress(summary + "\n\n🎨 Making your locker pictures…")
     replies = [(summary, None)]
     settings = user_settings(chat_id)
     safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", display_name)
@@ -799,7 +831,23 @@ def _device_login_thread(chat_id, device_code, user_id):
         )
         return
     send_reply(chat_id, "✅ Logged in — checking your locker…", None)
-    for reply in locker_from_session(chat_id, session):
+    try:
+        replies = locker_from_session(
+            chat_id, session,
+            progress=lambda text: send_reply(chat_id, text, None),
+        )
+    except Exception as error:
+        import traceback
+
+        traceback.print_exc()
+        send_reply(
+            chat_id,
+            "Something went wrong reading your locker. "
+            "Tap 🔎 Check account and try again.",
+            None,
+        )
+        return
+    for reply in replies[1:]:  # summary already sent by progress
         send_reply(
             chat_id, reply[0], reply[1],
             reply[2] if len(reply) > 2 else None,
